@@ -1,0 +1,65 @@
+model:
+  default: "deepseekv4-flash"
+  provider: "enterprise-model"
+
+providers:
+  enterprise-model:
+    name: "Enterprise DeepSeek Gateway"
+    base_url: "http://10.238.165.49:8080/v1"
+    key_env: "OPENAI_API_KEY"
+    transport: "openai_chat"
+
+plugins:
+  enabled:
+    - weknora-enterprise-knowledge
+
+memory:
+  memory_enabled: false
+  user_profile_enabled: false
+  nudge_interval: 0
+  flush_min_turns: 0
+
+session_reset:
+  mode: none
+
+max_concurrent_sessions: 10
+group_sessions_per_user: true
+
+agent:
+  # Hermes treats this as an inactivity timeout, not a wall-clock turn budget.
+  gateway_timeout: 60
+  gateway_timeout_warning: 45
+
+approvals:
+  mode: manual
+  timeout: 60
+  cron_mode: deny
+  mcp_reload_confirm: true
+  destructive_slash_confirm: true
+
+gateway:
+  platforms:
+    feishu:
+      enabled: true
+      extra:
+        connection_mode: websocket
+        default_group_policy: disabled
+        group_sessions_per_user: true
+
+skills:
+  creation_nudge_interval: 0
+  write_approval: true
+
+streaming:
+  enabled: false
+
+display:
+  tool_progress: all
+  tool_progress_grouping: accumulate
+  interim_assistant_messages: false
+  busy_input_mode: queue
+  long_running_notifications: true
+  platforms:
+    feishu:
+      tool_progress: all
+      tool_progress_grouping: accumulate

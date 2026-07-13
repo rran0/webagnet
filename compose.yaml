@@ -1,0 +1,84 @@
+services:
+  hermes-gateway:
+    build:
+      context: .
+      args:
+        HERMES_IMAGE: ${HERMES_IMAGE:-docker.m.daocloud.io/nousresearch/hermes-agent@sha256:b6c019227889e6675424a2b6223b2cafdd36bf7d1048d1ddd8e043b880d6cc0f}
+    image: ${HERMES_DERIVED_IMAGE:-weknora/hermes-new-employee-agent:v2026.7.1}
+    container_name: hermes-new-employee-agent
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - SETGID
+      - SETUID
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=256m
+    volumes:
+      # Docker Desktop mounts tmpfs /run as noexec; s6-overlay must execute
+      # its stage binaries there, so use an ephemeral anonymous volume.
+      - /run
+      - hermes-data:/opt/data
+      - hermes-feedback:/opt/data/feedback
+      - hermes-sessions:/opt/data/sessions
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      HERMES_UID: ${HERMES_UID:-10000}
+      HERMES_GID: ${HERMES_GID:-10000}
+    # Temporary fallback for the current host DNS outage. These CDN addresses
+    # were resolved through AliDNS DoH and should be removed once host DNS is healthy.
+    extra_hosts:
+      - "open.feishu.cn=119.167.193.18"
+      - "msg-frontier.feishu.cn=27.221.122.17"
+    command: ["gateway", "run"]
+    networks:
+      - weknora-internal
+
+  hermes-cleanup:
+    build:
+      context: .
+      args:
+        HERMES_IMAGE: ${HERMES_IMAGE:-docker.m.daocloud.io/nousresearch/hermes-agent@sha256:b6c019227889e6675424a2b6223b2cafdd36bf7d1048d1ddd8e043b880d6cc0f}
+    image: ${HERMES_DERIVED_IMAGE:-weknora/hermes-new-employee-agent:v2026.7.1}
+    container_name: hermes-new-employee-cleanup
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - DAC_OVERRIDE
+    network_mode: none
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+      - /run:rw,nosuid,size=32m
+    volumes:
+      - hermes-data:/opt/data
+      - hermes-feedback:/opt/data/feedback
+      - hermes-sessions:/opt/data/sessions
+    entrypoint:
+      - python
+    command:
+      - /opt/hermes-overlay/plugins/weknora-enterprise-knowledge/cleanup.py
+      - --retention-days
+      - "30"
+      - --interval-seconds
+      - "86400"
+
+volumes:
+  hermes-data:
+  hermes-feedback:
+  hermes-sessions:
+
+networks:
+  weknora-internal:
+    external: true
+    name: ${WEKNORA_NETWORK:-weknora_WeKnora-network}

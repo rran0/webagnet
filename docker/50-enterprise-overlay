@@ -1,0 +1,18 @@
+#!/command/with-contenv sh
+set -eu
+
+mkdir -p /opt/data/plugins /opt/data/skills /opt/data/feedback /opt/data/sessions
+
+if [ -d /opt/hermes-overlay/plugins ]; then
+  cp -R /opt/hermes-overlay/plugins/. /opt/data/plugins/
+fi
+if [ -d /opt/hermes-overlay/skills ]; then
+  cp -R /opt/hermes-overlay/skills/. /opt/data/skills/
+fi
+
+cp /opt/hermes-overlay/config.yaml /opt/data/config.yaml
+cp /opt/hermes-overlay/agent-context.md /opt/data/AGENTS.md
+cp /opt/hermes-overlay/agent-context.md /opt/data/agent-context.md
+
+chown -R hermes:hermes /opt/data/plugins /opt/data/skills /opt/data/feedback /opt/data/sessions
+chown hermes:hermes /opt/data/config.yaml /opt/data/AGENTS.md /opt/data/agent-context.md
