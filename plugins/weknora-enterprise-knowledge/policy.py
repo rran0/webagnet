@@ -19,11 +19,6 @@ class PolicyDecision:
 AUTO_ALLOW = {
     "search_company_knowledge",
     "ask_weknora_agent",
-    "weknora_knowledge_search",
-    "weknora_grep_chunks",
-    "weknora_list_knowledge_chunks",
-    "weknora_get_document_info",
-    "weknora_query_knowledge_graph",
     "read_file",
     "list_files",
     "get_status",

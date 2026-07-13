@@ -168,16 +168,14 @@ def run(args: argparse.Namespace) -> int:
     if not all(os.getenv(name, "").strip() for name in required):
         raise ValueError("required WeKnora environment is incomplete")
     agent_m = load_plugin_module("agent_client")
-    atomic_m = load_plugin_module("atomic_client")
     store_m = load_plugin_module("session_store")
     orch_m = load_plugin_module("orchestrator")
     agent = agent_m.WeKnoraAgentClient.from_environment()
-    atomic = atomic_m.WeKnoraAtomicClient.from_environment()
     direct_session = ""
     rows = []
     with tempfile.TemporaryDirectory() as temp:
         store = store_m.SessionStore(Path(temp) / "comparison.db")
-        orchestrator = orch_m.KnowledgeOrchestrator(store, agent, atomic)
+        orchestrator = orch_m.KnowledgeOrchestrator(store, agent)
         hermes_session = "comparison-" + os.urandom(12).hex()
         try:
             direct_session = agent.create_session()

@@ -214,7 +214,8 @@ class CitationTests(unittest.TestCase):
             plugin.CitationRewriter = original
 
         self.assertTrue(transformed.startswith(authoritative))
-        self.assertIn("部分来源信息暂不可用", transformed)
+        self.assertIn("来源：", transformed)
+        self.assertIn("[1] 文档A", transformed)
         self.assertNotIn("模型擅自改写", transformed)
 
     def test_agent_mode_formats_weknora_markdown_for_feishu(self):
@@ -255,7 +256,220 @@ class CitationTests(unittest.TestCase):
         self.assertIn("以上依据公司制度。", transformed)
         self.assertNotIn("<kb doc=", transformed)
         self.assertIn("- 等级：12；所需积分：8分；绩效要求：B及以上", transformed)
-        self.assertIn("来源：附件5：专业技术类序列中级及以下晋升所需积分和绩效考核结果要求.docx / 37db", transformed)
+        self.assertNotIn("[来源：", transformed)
+
+    def test_agent_mode_moves_inline_sources_to_final_source_list(self):
+        plugin = load_plugin_module("__init__")
+        authoritative = (
+            "申报需包含具体内容 [来源：（青岛银发〔2025〕573 号）管理办法 / chunk-1]："
+            "人员信息、行程安排和费用预算。[S1]"
+        )
+        plugin._remember("agent-inline-source", {
+            "ok": True,
+            "answer_mode": "agent",
+            "text": authoritative,
+            "sources": [{
+                "citation_id": "S1",
+                "title": "（青岛银发〔2025〕573 号）管理办法",
+                "knowledge_base_name": "人力知识库",
+                "chunk_id": "chunk-1",
+            }],
+        })
+
+        transformed = plugin.enforce_output_citations(
+            response_text="draft",
+            session_id="agent-inline-source",
+            platform="feishu",
+        )
+
+        self.assertIn("申报需包含具体内容[1]：人员信息、行程安排和费用预算。[1]", transformed)
+        self.assertEqual(1, transformed.count("来源："))
+        self.assertIn("- [1] （青岛银发〔2025〕573 号）管理办法，知识库：人力知识库", transformed)
+        self.assertNotIn("[来源：", transformed)
+
+    def test_agent_mode_uses_inline_source_when_sources_payload_is_empty(self):
+        plugin = load_plugin_module("__init__")
+        authoritative = (
+            "申报需包含以下具体内容 [来源：（青岛银发〔2025〕573 号）关于印发《青岛银行因公出国（境）管理办法》的通知 / 258e70f1-51ae-42ec-9a94-3f0e474d42ea]："
+            "人员信息、行程安排和费用预算。"
+        )
+        plugin._remember("agent-inline-source-only", {
+            "ok": True,
+            "answer_mode": "agent",
+            "text": authoritative,
+            "sources": [],
+        })
+
+        transformed = plugin.enforce_output_citations(
+            response_text="draft",
+            session_id="agent-inline-source-only",
+            platform="feishu",
+        )
+
+        self.assertIn("申报需包含以下具体内容[1]：人员信息、行程安排和费用预算。", transformed)
+        self.assertEqual(1, transformed.count("来源："))
+        self.assertIn("- [1] （青岛银发〔2025〕573 号）关于印发《青岛银行因公出国（境）管理办法》的通知", transformed)
+        self.assertNotIn("258e70f1-51ae-42ec-9a94-3f0e474d42ea", transformed)
+        self.assertNotIn("[来源：", transformed)
+
+    def test_agent_mode_only_lists_inline_cited_sources_when_candidates_are_noisy(self):
+        plugin = load_plugin_module("__init__")
+        doc = "（青岛银发〔2025〕573 号）关于印发《青岛银行因公出国（境）管理办法（2025 年 8 月修订）》的通知"
+        plugin._remember("agent-noisy-candidate-sources", {
+            "ok": True,
+            "answer_mode": "agent",
+            "text": (
+                "根据《青岛银行因公出国（境）管理办法》，因公出境需提交申请表、"
+                "邀请函和任务立项表。\n\n参考资料："
+                f"<kb doc=\"{doc}\" chunk_id=\"e9dda933-c832-42a9-b36d-6bbdfb04e63d\" />"
+            ),
+            "sources": [
+                {"title": "立项流程明白纸.pdf", "knowledge_base_name": "流程库"},
+                {"title": "护照、港澳通行证领取.docx", "knowledge_base_name": "流程库"},
+                {"title": f"{doc}.docx", "knowledge_base_name": "人力制度库"},
+            ],
+        })
+
+        transformed = plugin.enforce_output_citations(
+            response_text="draft",
+            session_id="agent-noisy-candidate-sources",
+            platform="feishu",
+        )
+
+        self.assertIn("因公出境需提交申请表、邀请函和任务立项表。", transformed)
+        self.assertNotIn("参考资料：[1]", transformed)
+        self.assertIn(f"- [1] {doc}，知识库：人力制度库", transformed)
+        self.assertNotIn("立项流程明白纸", transformed)
+        self.assertNotIn("护照、港澳通行证领取", transformed)
+        self.assertNotIn("- [2]", transformed)
+
+    def test_agent_mode_adds_answer_level_refs_when_no_inline_marker(self):
+        plugin = load_plugin_module("__init__")
+        plugin._remember("agent-source-list-only", {
+            "ok": True,
+            "answer_mode": "agent",
+            "text": "员工福利包括社会保险、住房公积金和健康体检。",
+            "sources": [
+                {"title": "员工福利制度", "knowledge_base_name": "人力知识库"},
+                {"title": "健康体检管理办法", "knowledge_base_name": "福利知识库"},
+            ],
+        })
+
+        transformed = plugin.enforce_output_citations(
+            response_text="draft",
+            session_id="agent-source-list-only",
+            platform="feishu",
+        )
+
+        self.assertIn("主要依据见文末来源：[1][2]", transformed)
+        self.assertIn("- [1] 员工福利制度，知识库：人力知识库", transformed)
+        self.assertIn("- [2] 健康体检管理办法，知识库：福利知识库", transformed)
+
+    def test_agent_mode_formats_tool_result_source_field_aliases(self):
+        plugin = load_plugin_module("__init__")
+        plugin._remember("agent-source-aliases", {
+            "ok": True,
+            "answer_mode": "agent",
+            "text": "新人晋升路径包括初始定级、积分制晋升和评聘制晋升。",
+            "sources": [{
+                "file_name": "青岛银行行员等级管理办法.pdf",
+                "kb_name": "人力制度库",
+                "chunk_id": "chunk-1",
+            }],
+        })
+
+        transformed = plugin.enforce_output_citations(
+            response_text="draft",
+            session_id="agent-source-aliases",
+            platform="feishu",
+        )
+
+        self.assertIn("主要依据见文末来源：[1]", transformed)
+        self.assertIn("- [1] 青岛银行行员等级管理办法.pdf，知识库：人力制度库", transformed)
+
+    def test_agent_mode_inserts_refs_when_source_titles_appear_in_body(self):
+        plugin = load_plugin_module("__init__")
+        plugin._remember("agent-title-match-sources", {
+            "ok": True,
+            "answer_mode": "agent",
+            "text": (
+                "根据《薪酬管理办法》规定，福利性收入包括节日补贴。\n"
+                "根据《考勤与假期管理制度》，员工享有年休假。\n"
+                "员工可通过智慧人事问答了解异地补贴。"
+            ),
+            "sources": [
+                {"title": "青岛银行薪酬管理办法", "knowledge_base_name": "人力知识库"},
+                {"title": "青岛银行考勤与假期管理制度", "knowledge_base_name": "制度库"},
+                {"title": "智慧人事问答", "knowledge_base_name": "问答库"},
+            ],
+        })
+
+        transformed = plugin.enforce_output_citations(
+            response_text="draft",
+            session_id="agent-title-match-sources",
+            platform="feishu",
+        )
+
+        self.assertIn("根据《薪酬管理办法》[1]规定", transformed)
+        self.assertIn("根据《考勤与假期管理制度》[2]，员工享有年休假。", transformed)
+        self.assertIn("员工可通过智慧人事问答[3]了解异地补贴。", transformed)
+        self.assertNotIn("主要依据见文末来源", transformed)
+        self.assertIn("- [1] 青岛银行薪酬管理办法，知识库：人力知识库", transformed)
+        self.assertIn("- [2] 青岛银行考勤与假期管理制度，知识库：制度库", transformed)
+        self.assertIn("- [3] 智慧人事问答，知识库：问答库", transformed)
+
+    def test_agent_mode_deduplicates_sources_and_reuses_inline_numbers(self):
+        plugin = load_plugin_module("__init__")
+        plugin._remember("agent-dedup-sources", {
+            "ok": True,
+            "answer_mode": "agent",
+            "text": (
+                "员工福利包括健康体检[kb doc=\"员工福利制度\" chunk_id=\"chunk-1\" />。"
+                "健康体检由单位统一组织[kb doc=\"员工福利制度\" chunk_id=\"chunk-2\" />。"
+            ),
+            "sources": [
+                {"title": "员工福利制度", "chunk_id": "chunk-1", "knowledge_base_name": "人力知识库"},
+                {"title": "员工福利制度", "chunk_id": "chunk-2", "knowledge_base_name": "人力知识库"},
+            ],
+        })
+
+        transformed = plugin.enforce_output_citations(
+            response_text="draft",
+            session_id="agent-dedup-sources",
+            platform="feishu",
+        )
+
+        self.assertIn("员工福利包括健康体检[1]。健康体检由单位统一组织[1]。", transformed)
+        self.assertEqual(1, transformed.count("- [1] 员工福利制度，知识库：人力知识库"))
+        self.assertNotIn("- [2] 员工福利制度", transformed)
+
+    def test_agent_mode_cleans_square_bracket_kb_tags(self):
+        plugin = load_plugin_module("__init__")
+        authoritative = (
+            "员工须持有新单位《提档介绍信》办理转递手续。"
+            "[kb doc=\"青岛银行人事档案管理办法（2025 年 7 月修订）\" chunk_id=\"13cceddc-c8f7-4b73-8199-070317a355e6\" />\n"
+            "档案管理人员需认真核对整理。"
+            "[kb doc=\"青岛银行人事档案管理办法（2025 年 7 月修订）\" chunk_id=\"33601415-8075-40c0-9663-ef686fcbbc5f\" />"
+        )
+        plugin._remember("agent-square-kb", {
+            "ok": True,
+            "answer_mode": "agent",
+            "text": authoritative,
+            "sources": [],
+        })
+
+        transformed = plugin.enforce_output_citations(
+            response_text="draft",
+            session_id="agent-square-kb",
+            platform="feishu",
+        )
+
+        self.assertIn("员工须持有新单位《提档介绍信》办理转递手续。", transformed)
+        self.assertIn("档案管理人员需认真核对整理。", transformed)
+        self.assertEqual(1, transformed.count("来源："))
+        self.assertIn("- [1] 青岛银行人事档案管理办法（2025 年 7 月修订）", transformed)
+        self.assertNotIn("[kb doc=", transformed)
+        self.assertNotIn("13cceddc-c8f7-4b73-8199-070317a355e6", transformed)
 
     def test_agent_mode_record_is_consumed_and_isolated(self):
         plugin = load_plugin_module("__init__")

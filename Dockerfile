@@ -8,6 +8,7 @@ USER root
 RUN uv pip install --python /opt/hermes/.venv/bin/python lark-oapi==1.5.3
 
 COPY plugins/ /opt/hermes-overlay/plugins/
+COPY scripts/ /opt/hermes-overlay/scripts/
 COPY skills/ /opt/hermes-overlay/skills/
 COPY config/config.yaml /opt/hermes-overlay/config.yaml
 COPY config/agent-context.md /opt/hermes-overlay/agent-context.md

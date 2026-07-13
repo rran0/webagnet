@@ -5,7 +5,7 @@
 - Docker Engine and Docker Compose v2 are installed.
 - WeKnora is reachable on the selected external Docker network.
 - The Hermes image is pinned to an approved release and production manifest digest.
-- A dedicated WeKnora tenant API key has read-only operational scope and fixed knowledge base IDs.
+- A dedicated WeKnora tenant API key has access to the approved Agent.
 - A dedicated model API credential and a non-production validation tenant exist.
 
 ## Feishu application
@@ -23,10 +23,10 @@ Only one running Hermes instance may hold the same Feishu App ID WebSocket conne
 ## WeKnora setup
 
 1. Create a dedicated service identity; do not reuse an administrator or employee key.
-2. Record the `人力知识库` and `慧宝` knowledge base IDs in `WEKNORA_KNOWLEDGE_BASE_IDS`.
+2. Configure the dedicated WeKnoraAgent with exactly the approved knowledge bases: `人力知识库` and `慧宝`.
 3. Set `WEKNORA_BASE_URL` to the internal service name, not a public endpoint.
-4. Verify `POST /api/v1/knowledge-search` using the service key.
-5. Confirm each returned item includes chunk ID, document ID/name, score, knowledge base ID/name, and an optional valid source URL.
+4. Verify the Agent session create/delete and message create/stop APIs using the service key.
+5. Confirm Agent answers return usable source metadata when enterprise knowledge is cited.
 6. Create a dedicated Agent with exactly the two approved knowledge bases,
    `人力知识库` and `慧宝`,
    chat and rerank enabled, multi-turn context enabled, and read-only tools only.
@@ -51,22 +51,20 @@ docker compose ps
 docker compose logs --tail=200 hermes-gateway
 ```
 
-Start with `WEKNORA_AGENT_ROUTE_ENABLED=false`. Validate the atomic path, then
-the dedicated Agent directly, then enable the route for project members and
-restart only the gateway. Confirm mapping, timeout, retry, and fallback logs
-before widening the pilot. The database schema is ready for `answer_mode`, but
+Start with `WEKNORA_AGENT_ROUTE_ENABLED=false`. Validate the dedicated Agent
+directly, then enable the route for project members and restart only the
+gateway. Confirm mapping, timeout, retry, and Agent-route error logs before
+widening the pilot. The database schema is ready for `answer_mode`, but
 do not use it as an operational signal until the Feishu feedback hook is wired
 to `record_answer` and that integration is validated end to end.
 
-Run the live contract and atomic path checks from a shell with the validation credentials exported:
+Run the Agent route load check from a shell with the validation credentials exported:
 
 ```bash
-WEKNORA_LIVE_TEST=1 /usr/bin/python3 -m unittest discover -s tests -p 'test_contract_live.py' -v
-/usr/bin/python3 scripts/smoke_test.py
-/usr/bin/python3 scripts/load_test.py --users 10 --duration 120
+/usr/bin/python3 scripts/load_agent_route.py --users 20 --duration 120
 ```
 
-在启用 Agent 默认路由前，还必须从宿主机运行混合模式发布门禁。该测试使用随机会话验证同一 WeKnora Agent 的两轮上下文，并逐一调用五个只读知识工具；测试结束会删除它创建的远端会话：
+在启用 Agent 默认路由前，还必须从宿主机运行 Agent live 发布门禁。该测试使用随机会话验证同一 WeKnora Agent 的两轮上下文；测试结束会删除它创建的远端会话：
 
 ```bash
 set -a
@@ -78,7 +76,7 @@ LC_ALL=en_US.UTF-8 \
 /usr/bin/python3 -m unittest tests.test_hybrid_live -v
 ```
 
-只有两个 live 测试都显示 `OK` 后，才能把 `WEKNORA_AGENT_ROUTE_ENABLED` 改为 `true` 并重建 gateway。命令不得回显 `.env` 内容或检索正文。
+只有 live 测试和压测都通过后，才能把 `WEKNORA_AGENT_ROUTE_ENABLED` 改为 `true` 并重建 gateway。命令不得回显 `.env` 内容或检索正文。
 
 ## Health and alerts
 
@@ -86,12 +84,12 @@ Check every five minutes:
 
 - both containers are running and not restart-looping;
 - the Gateway log contains one successful Feishu WebSocket connection;
-- WeKnora search error/timeout rate;
+- WeKnora Agent error/timeout rate;
 - model 429/5xx rate and P95 turn duration;
 - `/opt/data` volume usage, SQLite write health, and cleanup failures;
 - rejected policy calls, approval timeouts, and citation fallback rate.
 - Agent session mapping/claim age, request failures by error code, retries,
-  `atomic_fallback` rate, and cleanup failure count.
+  and cleanup failure count.
 
 Useful commands:
 
@@ -148,6 +146,16 @@ all new questions use the atomic path.
 - SQLite unhealthy: final text answers may continue, but feedback must be marked unavailable; check disk, ownership, integrity, and WAL files.
 - Missing/unknown citations: return the safe “未找到可靠依据” response and inspect source metadata. Do not disable citation enforcement.
 - Disk pressure: stop ingestion or traffic first, run the cleanup service once, then investigate volume growth. Do not manually delete active Session files.
+- Manual payload-cache clear: run a dry run first, then clear only completed/failed Agent request payloads:
+
+```bash
+docker compose exec hermes-gateway /usr/bin/python3 /opt/hermes-overlay/scripts/clear_agent_cache.py --dry-run
+docker compose exec hermes-gateway /usr/bin/python3 /opt/hermes-overlay/scripts/clear_agent_cache.py
+```
+
+  Do not add `--include-mappings` unless you intentionally want to reset
+  Hermes-WeKnora session continuity; if used, prefer also adding
+  `--delete-remote-sessions` so remote WeKnora sessions are not orphaned.
 
 ## Pilot gates
 
@@ -162,12 +170,10 @@ all new questions use the atomic path.
 - `agent.gateway_timeout` is an inactivity timeout, not a strict whole-turn wall-clock deadline.
 - The custom feedback card payload and store are implemented, but the pinned Hermes plugin API cannot attach a custom card to the final Feishu response. A reviewed adapter extension is required before feedback is considered end-to-end complete.
 - Side-effect tools that cannot guarantee per-call native approval are disabled rather than executed through a custom bypass.
-- The cleanup container has `network_mode: none`; it removes local answers,
-  requests, expired mapping claims, inactive mappings, sessions, attachments,
-  and temporary files only. It does not claim to delete remote WeKnora
-  sessions. Remote deletion requires a reviewed cleanup transport, placing the
-  container on the internal network, least-privilege credentials, bounded
-  timeouts, and deletion only after local active-reference checks.
+- The cleanup container deletes expired local payload rows every six hours and
+  inactive Hermes-to-WeKnora mappings after seven days. It attempts to delete
+  the remote WeKnora session before removing a local mapping; failed remote
+  deletes leave the local mapping for the next cleanup retry.
 - Hermes schema changes must be applied in the pinned release's documented
   order before this plugin's forward-only SQLite migrations 001 through 006.
   Do not reorder or manually mark migrations complete; snapshot first and test

@@ -10,13 +10,19 @@ class ToolPolicyTests(unittest.TestCase):
 
     def test_read_only_knowledge_and_status_are_allowed(self):
         for name in (
-            "search_company_knowledge", "ask_weknora_agent",
-            "weknora_knowledge_search", "weknora_grep_chunks",
-            "weknora_list_knowledge_chunks", "weknora_get_document_info",
-            "weknora_query_knowledge_graph", "read_file", "get_status",
+            "search_company_knowledge", "ask_weknora_agent", "read_file", "get_status",
         ):
             decision = self.policy.classify_tool(name)
             self.assertEqual(self.policy.Decision.ALLOW, decision.decision)
+
+    def test_direct_weknora_tools_are_denied(self):
+        for name in (
+            "weknora_knowledge_search", "weknora_grep_chunks",
+            "weknora_list_knowledge_chunks", "weknora_get_document_info",
+            "weknora_query_knowledge_graph",
+        ):
+            decision = self.policy.classify_tool(name)
+            self.assertEqual(self.policy.Decision.DENY, decision.decision)
 
     def test_native_side_effect_tools_require_approval(self):
         for name in ("computer_use", "skill_manage", "memory_manage"):

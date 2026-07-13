@@ -68,7 +68,7 @@ class GatewayConfigTests(unittest.TestCase):
 
     def test_employee_sessions_are_isolated_and_bounded(self):
         self.assertIn("group_sessions_per_user: true", self.config)
-        self.assertIn("max_concurrent_sessions: 10", self.config)
+        self.assertIn("max_concurrent_sessions: 20", self.config)
         self.assertIn("busy_input_mode: queue", self.config)
 
     def test_long_term_personalization_and_skill_nudges_are_disabled(self):

@@ -1,7 +1,8 @@
 model:
-  default: "deepseekv4-flash"
+  default: "llm_weknora_01"
   provider: "enterprise-model"
-
+  context_length: 81960
+  max_tokens: 2048
 providers:
   enterprise-model:
     name: "Enterprise DeepSeek Gateway"
@@ -22,7 +23,7 @@ memory:
 session_reset:
   mode: none
 
-max_concurrent_sessions: 10
+max_concurrent_sessions: 20
 group_sessions_per_user: true
 
 agent:

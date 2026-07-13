@@ -56,7 +56,9 @@ services:
       - ALL
     cap_add:
       - DAC_OVERRIDE
-    network_mode: none
+    env_file:
+      - path: .env
+        required: false
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=64m
       - /run:rw,nosuid,size=32m
@@ -68,10 +70,16 @@ services:
       - python
     command:
       - /opt/hermes-overlay/plugins/weknora-enterprise-knowledge/cleanup.py
-      - --retention-days
-      - "30"
-      - --interval-seconds
+      - --payload-retention-hours
+      - "6"
+      - --payload-interval-seconds
+      - "21600"
+      - --mapping-retention-days
+      - "7"
+      - --mapping-interval-seconds
       - "86400"
+    networks:
+      - weknora-internal
 
 volumes:
   hermes-data:

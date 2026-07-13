@@ -80,7 +80,7 @@ class OrchestratorTests(unittest.TestCase):
 
     def make(self, agent=None, atomic=None, **kwargs):
         return self.m.KnowledgeOrchestrator(
-            self.store, agent or Agent(), atomic or Atomic(), **kwargs
+            self.store, agent or Agent(), **kwargs
         )
 
     def test_first_success_is_verbatim_and_progress_forwarded(self):
@@ -93,6 +93,8 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual([{"type": "tool_call"}], result["tool_events"])
         self.assertEqual("tool_call", progress[-1]["type"])
         self.assertEqual(1, agent.created)
+        self.assertEqual("secret query", agent.calls[0][1])
+        self.assertNotIn("请直接回答", agent.calls[0][1])
 
     def test_retry_exactly_once_with_same_ids(self):
         agent = Agent([AgentError(), Answer("ok")])
@@ -123,16 +125,13 @@ class OrchestratorTests(unittest.TestCase):
         agent, atomic = Agent(), Atomic()
         orch = self.make(agent, atomic)
         arguments = {"queries": ["票易贴"]}
-        first = orch.execute_atomic(
+        result = orch.execute_atomic(
             "h1", "message-1", "weknora_knowledge_search", arguments
         )
-        second = orch.execute_atomic(
-            "h1", "message-1", "weknora_knowledge_search", arguments
-        )
-        self.assertEqual(first, second)
-        self.assertEqual("atomic", first["answer_mode"])
-        self.assertEqual(1, len(atomic.calls))
-        self.assertEqual(1, agent.created)
+        self.assertFalse(result["ok"])
+        self.assertEqual("direct_weknora_tools_disabled", result["error"]["code"])
+        self.assertEqual([], atomic.calls)
+        self.assertEqual(0, agent.created)
 
     def test_mapping_created_once_and_reused(self):
         agent = Agent([Answer(), Answer()])
@@ -182,10 +181,10 @@ class OrchestratorTests(unittest.TestCase):
                 raise AgentError("timeout", True)
         agent = TimeoutAgent([Answer()])
         result = self.make(agent).ask("h1", "r1", "q")
-        self.assertEqual("atomic_fallback", result["answer_mode"])
+        self.assertEqual("timeout", result["error"]["code"])
         self.assertEqual([("wk-session", "m-progress")], agent.stops)
 
-    def test_agent_deadline_reserves_fallback_and_bounds_stop(self):
+    def test_agent_deadline_uses_full_budget_and_bounds_stop(self):
         class Clock:
             now = 0.0
             def __call__(self):
@@ -205,41 +204,29 @@ class OrchestratorTests(unittest.TestCase):
                 inner.stop_timeouts.append(timeout_seconds)
                 clock.now += timeout_seconds
 
-        class DeadlineAtomic(Atomic):
-            def __init__(inner):
-                super().__init__()
-                inner.timeouts = []
-            def execute(inner, name, arguments, *, session_id, timeout_seconds=None):
-                inner.timeouts.append(timeout_seconds)
-                return super().execute(name, arguments, session_id=session_id, timeout_seconds=timeout_seconds)
-
-        agent, atomic = DeadlineAgent(), DeadlineAtomic()
+        agent, atomic = DeadlineAgent(), Atomic()
         result = self.make(agent, atomic, clock=clock).ask("h1", "r1", "q")
-        self.assertEqual("atomic_fallback", result["answer_mode"])
-        self.assertEqual([45.0], agent.ask_timeouts)
-        self.assertEqual([2.0], agent.stop_timeouts)
-        self.assertEqual([13.0], atomic.timeouts)
+        self.assertEqual("timeout", result["error"]["code"])
+        self.assertEqual([60.0], agent.ask_timeouts)
+        self.assertEqual([], agent.stop_timeouts)
+        self.assertEqual([], atomic.calls)
         self.assertLessEqual(clock.now, 60.0)
 
-    def test_late_atomic_result_is_not_returned_as_success(self):
+    def test_agent_timeout_is_not_returned_as_success(self):
         class Clock:
             now = 0.0
             def __call__(self):
                 return self.now
         clock = Clock()
 
-        class LateAtomic(Atomic):
-            def execute(inner, name, arguments, *, session_id, timeout_seconds=None):
-                clock.now += timeout_seconds
-                return super().execute(
-                    name, arguments, session_id=session_id,
-                    timeout_seconds=timeout_seconds,
-                )
-
+        atomic = Atomic()
         result = self.make(
-            Agent([AgentError(), AgentError()]), LateAtomic(), clock=clock
+            Agent([AgentError("timeout", True), AgentError("timeout", True)]),
+            atomic,
+            clock=clock,
         ).ask("h1", "r1", "q")
         self.assertEqual("timeout", result["error"]["code"])
+        self.assertEqual([], atomic.calls)
         self.assertEqual("failed", self.store.get_request("r1").status)
 
     def test_two_stores_create_one_mapping_and_both_requests_use_it(self):
@@ -265,8 +252,8 @@ class OrchestratorTests(unittest.TestCase):
 
         agent = SharedAgent()
         orchestrators = (
-            self.m.KnowledgeOrchestrator(self.store, agent, Atomic()),
-            self.m.KnowledgeOrchestrator(second_store, agent, Atomic()),
+            self.m.KnowledgeOrchestrator(self.store, agent),
+            self.m.KnowledgeOrchestrator(second_store, agent),
         )
         results = []
         first = threading.Thread(target=lambda: results.append(
@@ -315,7 +302,7 @@ class OrchestratorTests(unittest.TestCase):
             def delete_session(inner, session_id, *, timeout_seconds=None):
                 inner.deleted.append(session_id)
         agent = DeletingAgent()
-        orch = self.m.KnowledgeOrchestrator(ConflictStore(), agent, Atomic())
+        orch = self.m.KnowledgeOrchestrator(ConflictStore(), agent)
         mapping = orch._mapping("h1", "r1", orch.clock() + 10)
         self.assertIs(winner, mapping)
         self.assertEqual(["wk-orphan"], agent.deleted)
@@ -343,7 +330,7 @@ class OrchestratorTests(unittest.TestCase):
                 inner.deleted.append(session_id)
                 raise AgentError("service_unavailable", True)
         store, agent = StaleStore(), BrokenDeleteAgent()
-        orch = self.m.KnowledgeOrchestrator(store, agent, Atomic())
+        orch = self.m.KnowledgeOrchestrator(store, agent)
         with self.assertRaises(RuntimeError) as raised:
             orch._mapping("h1", "r1", orch.clock() + 10)
         self.assertIs(original, raised.exception)
@@ -372,18 +359,27 @@ class OrchestratorTests(unittest.TestCase):
             def delete_session(inner, session_id, *, timeout_seconds=None):
                 inner.deleted.append(session_id)
         store, agent = AmbiguousStore(), TrackingAgent()
-        orch = self.m.KnowledgeOrchestrator(store, agent, Atomic())
+        orch = self.m.KnowledgeOrchestrator(store, agent)
         self.assertIs(committed, orch._mapping("h1", "r1", orch.clock() + 10))
         self.assertEqual([], agent.deleted)
         self.assertTrue(store.released)
 
-    def test_oversized_result_is_cached_as_terminal_error(self):
-        agent = Agent([Answer("x" * (2 * 1024 * 1024))])
+    def test_oversized_result_is_compacted_for_cache_without_blocking_answer(self):
+        huge_event = {"type": "tool_result", "content": "E" * (2 * 1024 * 1024)}
+        huge_source = {"title": "manual", "content": "C" * 5000}
+        agent = Agent([Answer("visible answer", [huge_source], [huge_event])])
         orch = self.make(agent)
         first = orch.ask("h1", "r1", "q")
         second = orch.ask("h1", "r1", "q")
-        self.assertEqual("result_too_large", first["error"]["code"])
-        self.assertEqual(first, second)
+        self.assertEqual("agent", first["answer_mode"])
+        self.assertEqual("visible answer", first["text"])
+        self.assertEqual([huge_event], first["tool_events"])
+        self.assertEqual("agent", second["answer_mode"])
+        self.assertEqual("visible answer", second["text"])
+        self.assertEqual([], second["tool_events"])
+        self.assertTrue(second["diagnostics"]["cache_truncated"])
+        self.assertEqual(1, second["diagnostics"]["omitted_tool_events"])
+        self.assertLessEqual(len(second["sources"][0]["content"]), 330)
         self.assertEqual(1, len(agent.calls))
         self.assertEqual("completed", self.store.get_request("r1").status)
 
@@ -397,26 +393,43 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual(first, second)
         self.assertEqual(1, len(agent.calls))
 
-    def test_two_failures_fallback_once_with_label(self):
+    def test_two_failures_return_agent_route_error_without_atomic_fallback(self):
         agent, atomic = Agent([AgentError(), AgentError()]), Atomic()
         result = self.make(agent, atomic).ask("h1", "r1", "q")
-        self.assertEqual("atomic_fallback", result["answer_mode"])
-        self.assertIn("降级", result["text"])
-        self.assertEqual(1, len(atomic.calls))
-        self.assertEqual(("weknora_knowledge_search", {"queries": ["q"]}, "wk-session"), atomic.calls[0][:3])
+        self.assertEqual("service_unavailable", result["error"]["code"])
+        self.assertEqual([], atomic.calls)
 
-    def test_empty_answer_falls_back(self):
+    def test_empty_answer_returns_agent_route_error(self):
         result = self.make(Agent([Answer(""), Answer("")])).ask("h1", "r1", "q")
-        self.assertEqual("atomic_fallback", result["answer_mode"])
+        self.assertEqual("empty_answer", result["error"]["code"])
 
-    def test_fallback_failure_is_typed_and_failed(self):
+    def test_transitional_agent_answer_is_returned_verbatim(self):
+        text = "现在我已经获取了青岛银行员工福利、津贴补贴和休假制度的详细信息，可以为您整理。"
+        result = self.make(Agent([
+            Answer(text)
+        ])).ask("h1", "r1", "员工福利都有哪些")
+        self.assertEqual("agent", result["answer_mode"])
+        self.assertEqual(text, result["text"])
+        self.assertEqual("completed", self.store.get_request("r1").status)
+
+    def test_normal_substantive_answer_is_not_marked_incomplete(self):
+        text = (
+            "根据检索结果，员工福利包括社会保险、住房公积金和健康体检。"
+            "一、福利待遇包括固定薪酬、绩效薪酬和福利性收入。"
+        )
+        result = self.make(Agent([Answer(text)])).ask("h1", "r1", "员工福利")
+        self.assertEqual("agent", result["answer_mode"])
+        self.assertEqual(text, result["text"])
+
+    def test_atomic_failure_path_is_not_used(self):
         atomic = Atomic(AgentError("atomic_failed", False))
         result = self.make(Agent([AgentError(), AgentError()]), atomic).ask("h1", "r1", "q")
-        self.assertEqual("atomic_failed", result["error"]["code"])
+        self.assertEqual("service_unavailable", result["error"]["code"])
+        self.assertEqual([], atomic.calls)
         self.assertEqual("failed", self.store.get_request("r1").status)
 
     def test_stale_cas_cannot_overwrite(self):
-        agent = Agent([AgentError(), AgentError()])
+        agent = Agent([Answer("ok")])
         original = self.store.complete_request
         def stale(*args, **kwargs):
             raise self.m.StaleRequestClaimError("stale")

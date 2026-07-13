@@ -23,6 +23,14 @@ class Transport:
         return self.responses.pop(0)
 
 
+class DeleteTransport:
+    def __init__(self, responses):
+        self.responses, self.calls = list(responses), []
+    def __call__(self, url, headers, timeout):
+        self.calls.append((url, headers, timeout))
+        return self.responses.pop(0)
+
+
 def sse(*events):
     return "".join("data: " + json.dumps(event) + "\r\n\r\n" for event in events).encode()
 
@@ -69,6 +77,28 @@ class AgentClientTests(unittest.TestCase):
         answer = client.ask("s", "q", "r")
         self.assertEqual("你好", answer.text)
 
+    def test_final_answer_block_replaces_draft_answer_text(self):
+        stream = sse(
+            {"response_type": "answer", "content": "草稿答案，不应展示。\n\n", "done": False},
+            {"response_type": "answer", "content": "<生成回答>\n最终答案。[kb doc=\"制度\" />\n</生成回答>", "done": True},
+            {"response_type": "complete", "done": True},
+        )
+        response = Response([stream])
+        client = self.m.WeKnoraAgentClient("https://x.test", "secret", "a", transport=Transport([response]))
+        answer = client.ask("s", "q", "r")
+        self.assertEqual("最终答案。[kb doc=\"制度\" />", answer.text)
+        self.assertNotIn("草稿答案", answer.text)
+
+    def test_last_final_answer_block_wins(self):
+        stream = sse(
+            {"response_type": "answer", "content": "<生成回答>旧答案</生成回答>", "done": False},
+            {"response_type": "answer", "content": "\n<生成回答>新答案</生成回答>", "done": True},
+            {"response_type": "complete", "done": True},
+        )
+        response = Response([stream])
+        client = self.m.WeKnoraAgentClient("https://x.test", "secret", "a", transport=Transport([response]))
+        self.assertEqual("新答案", client.ask("s", "q", "r").text)
+
     def test_recoverable_error_event_is_kept_as_tool_event(self):
         stream = sse(
             {"response_type": "error", "content": "tool validation failed"},
@@ -83,6 +113,48 @@ class AgentClientTests(unittest.TestCase):
         self.assertEqual("error", answer.tool_events[0]["type"])
         self.assertEqual("error", progress[0]["type"])
         self.assertTrue(response.closed)
+
+    def test_sources_are_recovered_from_tool_result_data(self):
+        stream = sse(
+            {
+                "response_type": "tool_result",
+                "content": "found",
+                "data": {
+                    "results": [{
+                        "file_name": "青岛银行行员等级管理办法.pdf",
+                        "knowledge_base_name": "人力制度库",
+                        "chunk_id": "chunk-1",
+                    }],
+                },
+            },
+            {"response_type": "answer", "content": "晋升路径如下。", "done": True},
+            {"response_type": "complete", "done": True},
+        )
+        response = Response([stream])
+        client = self.m.WeKnoraAgentClient("https://x.test", "secret", "a", transport=Transport([response]))
+        answer = client.ask("s", "q", "r")
+        self.assertEqual("晋升路径如下。", answer.text)
+        self.assertEqual("青岛银行行员等级管理办法.pdf", answer.sources[0]["file_name"])
+
+    def test_sources_are_recovered_from_tool_result_json_content(self):
+        stream = sse(
+            {
+                "response_type": "tool_result",
+                "content": json.dumps({
+                    "references": [{
+                        "doc_name": "专业技术序列实施细则.docx",
+                        "kb_name": "人力制度库",
+                    }],
+                }, ensure_ascii=False),
+                "data": {},
+            },
+            {"response_type": "answer", "content": "专业序列如下。", "done": True},
+            {"response_type": "complete", "done": True},
+        )
+        response = Response([stream])
+        client = self.m.WeKnoraAgentClient("https://x.test", "secret", "a", transport=Transport([response]))
+        answer = client.ask("s", "q", "r")
+        self.assertEqual("专业技术序列实施细则.docx", answer.sources[0]["doc_name"])
 
     def test_errors_are_typed_and_response_is_closed(self):
         cases = [
@@ -106,6 +178,16 @@ class AgentClientTests(unittest.TestCase):
         with self.assertRaises(self.m.WeKnoraAgentClientError) as raised:
             client.ask("s", "q", "x" * 37)
         self.assertEqual("invalid_request", raised.exception.code)
+
+    def test_delete_session_is_idempotent_for_missing_remote_session(self):
+        response = Response([b"{}"], status=404)
+        delete_transport = DeleteTransport([response])
+        client = self.m.WeKnoraAgentClient(
+            "https://x.test", "secret", "a",
+            transport=Transport([]), delete_transport=delete_transport,
+        )
+        self.assertIsNone(client.delete_session("s"))
+        self.assertTrue(response.closed)
 
     def test_from_environment_uses_agent_timeout_without_leaking_bad_value(self):
         env = {

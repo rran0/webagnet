@@ -1,4 +1,4 @@
-"""Idempotent Agent-first knowledge orchestration with an atomic fallback."""
+"""Idempotent Agent-only knowledge orchestration."""
 
 from __future__ import annotations
 
@@ -12,8 +12,9 @@ from .session_store import PayloadTooLargeError, StaleRequestClaimError
 
 DEFAULT_BUDGET_SECONDS = 60.0
 DEFAULT_SEARCH_LIMIT = 10
-DEFAULT_FALLBACK_RESERVE_SECONDS = 15.0
 MAX_STOP_SECONDS = 2.0
+MAX_CACHED_SOURCE_CONTENT_CHARS = 300
+MAX_CACHED_TOOL_EVENTS = 0
 NON_FALLBACK_CODES = {
     "authentication_failed",
     "permission_denied",
@@ -40,19 +41,16 @@ class KnowledgeOrchestrator:
         self,
         session_store: Any,
         agent_client: Any,
-        atomic_client: Any,
         *,
         agent_id: Optional[str] = None,
         budget_seconds: float = DEFAULT_BUDGET_SECONDS,
-        fallback_reserve_seconds: float = DEFAULT_FALLBACK_RESERVE_SECONDS,
+        fallback_reserve_seconds: float = 0.0,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
         search_limit: int = DEFAULT_SEARCH_LIMIT,
     ):
         if budget_seconds <= 0:
             raise ValueError("budget_seconds must be positive")
-        if fallback_reserve_seconds <= 0 or fallback_reserve_seconds >= budget_seconds:
-            raise ValueError("fallback reserve must be positive and less than total budget")
         if not isinstance(search_limit, int) or isinstance(search_limit, bool) or search_limit <= 0:
             raise ValueError("search_limit must be a positive integer")
         resolved_agent_id = agent_id or getattr(agent_client, "agent_id", "")
@@ -60,10 +58,9 @@ class KnowledgeOrchestrator:
             raise ValueError("agent_id must be configured")
         self.store = session_store
         self.agent_client = agent_client
-        self.atomic_client = atomic_client
         self.agent_id = resolved_agent_id
         self.budget_seconds = float(budget_seconds)
-        self.fallback_reserve_seconds = float(fallback_reserve_seconds)
+        self.fallback_reserve_seconds = max(0.0, float(fallback_reserve_seconds))
         self.clock = clock
         self.sleep = sleep
         self.search_limit = search_limit
@@ -76,6 +73,98 @@ class KnowledgeOrchestrator:
     def _code(exc: BaseException) -> str:
         code = getattr(exc, "code", "orchestration_failed")
         return code if isinstance(code, str) and code else "orchestration_failed"
+
+    @staticmethod
+    def _truncate(value: str, limit: int) -> str:
+        if len(value) <= limit:
+            return value
+        return value[:limit].rstrip() + "…[truncated]"
+
+    def _compact_value_for_cache(self, value: Any, *, depth: int = 0) -> Any:
+        if isinstance(value, str):
+            return self._truncate(value, 1000)
+        if isinstance(value, list):
+            if depth >= 3:
+                return {"omitted_items": len(value)}
+            compacted = [
+                self._compact_value_for_cache(item, depth=depth + 1)
+                for item in value[:5]
+            ]
+            if len(value) > 5:
+                compacted.append({"omitted_items": len(value) - 5})
+            return compacted
+        if isinstance(value, dict):
+            if depth >= 3:
+                return {"truncated": True}
+            return {
+                str(key): self._compact_value_for_cache(item, depth=depth + 1)
+                for key, item in list(value.items())[:20]
+            }
+        return value
+
+    def _compact_source_for_cache(self, source: Any) -> Any:
+        if not isinstance(source, dict):
+            return source
+        keep_keys = {
+            "citation_id", "title", "document_name", "knowledge_title",
+            "knowledge_base", "knowledge_base_name", "knowledge_base_id",
+            "source_url", "url", "document_id", "knowledge_id", "chunk_id", "score",
+        }
+        compacted = {
+            str(key): value
+            for key, value in source.items()
+            if key in keep_keys and value not in (None, "")
+        }
+        for content_key in ("content", "text", "chunk_content", "summary"):
+            content = source.get(content_key)
+            if isinstance(content, str) and content.strip():
+                compacted[content_key] = self._truncate(
+                    content.strip(), MAX_CACHED_SOURCE_CONTENT_CHARS
+                )
+                break
+        return compacted
+
+    def _compact_result_for_cache(self, result: dict[str, Any]) -> dict[str, Any]:
+        compacted: dict[str, Any] = {}
+        for key in ("ok", "answer_mode", "status", "message", "error", "text"):
+            if key in result:
+                compacted[key] = result[key]
+        sources = result.get("sources")
+        if isinstance(sources, list):
+            compacted["sources"] = [
+                self._compact_source_for_cache(item) for item in sources[:20]
+            ]
+            omitted_sources = max(0, len(sources) - 20)
+        else:
+            omitted_sources = 0
+            if "sources" in result:
+                compacted["sources"] = []
+        diagnostics = result.get("diagnostics")
+        compacted["diagnostics"] = (
+            self._compact_value_for_cache(diagnostics)
+            if isinstance(diagnostics, dict) else {}
+        )
+        compacted["diagnostics"]["cache_truncated"] = True
+        tool_events = result.get("tool_events")
+        if isinstance(tool_events, list):
+            compacted["tool_events"] = tool_events[:MAX_CACHED_TOOL_EVENTS]
+            compacted["diagnostics"]["omitted_tool_events"] = len(tool_events)
+        elif "tool_events" in result:
+            compacted["tool_events"] = []
+            compacted["diagnostics"]["omitted_tool_events"] = 1
+        if omitted_sources:
+            compacted["diagnostics"]["omitted_sources"] = omitted_sources
+        if "data" in result:
+            compacted["data"] = self._compact_value_for_cache(result["data"])
+        return compacted
+
+    def _minimal_cached_result(self, result: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "ok": bool(result.get("ok")),
+            "answer_mode": result.get("answer_mode", "agent"),
+            "status": "cache_truncated",
+            "diagnostics": {"cache_truncated": True, "cache_minimal": True},
+        }
 
     def _remaining_until(self, deadline: float) -> float:
         remaining = deadline - self.clock()
@@ -145,28 +234,31 @@ class KnowledgeOrchestrator:
         result: dict[str, Any],
     ) -> dict[str, Any]:
         try:
-            self.store._encode_payload(result)
+            self.store.complete_request(
+                request_id, hermes_session_id, attempt,
+                result["answer_mode"], result,
+            )
         except Exception as exc:
             if not isinstance(exc, PayloadTooLargeError) and exc.__class__.__name__ != "PayloadTooLargeError":
                 raise
-            error = {
-                "ok": False,
-                "status": "error",
-                "answer_mode": result.get("answer_mode", "agent"),
-                "error": {
-                    "code": "result_too_large",
-                    "message": "knowledge result exceeded the cache size limit",
-                },
-            }
-            self.store.complete_request(
-                request_id, hermes_session_id, attempt,
-                error["answer_mode"], error,
-            )
-            return error
-        self.store.complete_request(
-            request_id, hermes_session_id, attempt,
-            result["answer_mode"], result,
-        )
+            compacted = self._compact_result_for_cache(result)
+            try:
+                self.store.complete_request(
+                    request_id, hermes_session_id, attempt,
+                    compacted.get("answer_mode", result.get("answer_mode", "agent")),
+                    compacted,
+                )
+            except Exception as compact_exc:
+                if (
+                    not isinstance(compact_exc, PayloadTooLargeError)
+                    and compact_exc.__class__.__name__ != "PayloadTooLargeError"
+                ):
+                    raise
+                minimal = self._minimal_cached_result(result)
+                self.store.complete_request(
+                    request_id, hermes_session_id, attempt,
+                    minimal["answer_mode"], minimal,
+                )
         return result
 
     def _fail(self, request_id: str, hermes_session_id: str, attempt: int) -> None:
@@ -224,50 +316,10 @@ class KnowledgeOrchestrator:
         tool_name: str,
         arguments: dict[str, Any],
     ) -> dict[str, Any]:
-        fingerprint = json.dumps(
-            [request_id, tool_name, arguments],
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-            allow_nan=False,
+        return self._error(
+            "direct_weknora_tools_disabled",
+            "Direct WeKnora retrieval tools are disabled; use the WeKnora Agent route.",
         )
-        atomic_request_id = "a-" + hashlib.sha256(
-            fingerprint.encode("utf-8")
-        ).hexdigest()[:32]
-        started = self.clock()
-        total_deadline = started + self.budget_seconds
-        with self.store.session_guard(hermes_session_id):
-            claim = self.store.begin_request(atomic_request_id, hermes_session_id)
-            if claim.state == "completed":
-                return claim.request.final_payload
-            if not claim.owns_claim:
-                return self._error(
-                    "request_in_progress", "knowledge tool request is already in progress"
-                )
-            try:
-                mapping = self._mapping(
-                    hermes_session_id, atomic_request_id, total_deadline
-                )
-                response = self.atomic_client.execute(
-                    tool_name,
-                    arguments,
-                    session_id=mapping.weknora_session_id,
-                    timeout_seconds=self._remaining_until(total_deadline),
-                )
-                result = dict(response)
-                result["ok"] = True
-                result["answer_mode"] = "atomic"
-                return self._complete_result(
-                    atomic_request_id,
-                    hermes_session_id,
-                    claim.attempt,
-                    result,
-                )
-            except BaseException as exc:
-                self._fail(atomic_request_id, hermes_session_id, claim.attempt)
-                return self._error(
-                    self._code(exc), "knowledge tool request could not be completed"
-                )
 
     def _agent_then_fallback(
         self,
@@ -336,23 +388,4 @@ class KnowledgeOrchestrator:
             except Exception:
                 diagnostics["agent_stop"] = "failed"
 
-        fallback = self.atomic_client.execute(
-            "weknora_knowledge_search",
-            {"queries": [query]},
-            session_id=session_id,
-            timeout_seconds=self._remaining_until(total_deadline),
-        )
-        self._remaining_until(total_deadline)
-        data = fallback.get("data", {})
-        raw_text = data.get("answer", data.get("text", "")) if isinstance(data, dict) else ""
-        text = raw_text if isinstance(raw_text, str) else ""
-        diagnostics["fallback"] = fallback.get("diagnostics", {})
-        return {
-            "ok": True,
-            "answer_mode": "atomic_fallback",
-            "text": "【知识库降级结果】" + text,
-            "data": data,
-            "sources": fallback.get("sources", []),
-            "tool_events": [],
-            "diagnostics": diagnostics,
-        }
+        raise last_error

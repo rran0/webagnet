@@ -1,14 +1,15 @@
 name: weknora-enterprise-knowledge
 version: 0.1.0
-description: Search approved enterprise knowledge in WeKnora with citation metadata.
+description: Answer approved enterprise knowledge questions through WeKnoraAgent.
 permissions:
   network:
     - WEKNORA_BASE_URL
   policy: fail-closed
 entrypoint: __init__.py
 provides_tools:
+  - ask_weknora_agent
   - search_company_knowledge
 requires_env:
   - WEKNORA_BASE_URL
   - WEKNORA_API_KEY
-  - WEKNORA_KNOWLEDGE_BASE_IDS
+  - WEKNORA_AGENT_ID

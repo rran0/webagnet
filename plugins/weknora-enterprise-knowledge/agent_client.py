@@ -13,7 +13,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Optional
 
-from .atomic_client import _NO_REDIRECT_OPENER, _normalize_base_url
+from .http_utils import NO_REDIRECT_OPENER, normalize_base_url
 
 DEFAULT_TIMEOUT_SECONDS = 20.0
 MAX_EVENT_BYTES = 256 * 1024
@@ -21,6 +21,19 @@ MAX_STREAM_BYTES = 8 * 1024 * 1024
 MAX_ANSWER_BYTES = 2 * 1024 * 1024
 MAX_SOURCES = 200
 SAFE_ID = re.compile(r"^[A-Za-z0-9._:-]{1,36}$")
+FINAL_ANSWER_BLOCK = re.compile(
+    r"<\s*生成回答\s*>(?P<body>.*?)<\s*/\s*生成回答\s*>",
+    re.DOTALL,
+)
+REFERENCE_KEYS = (
+    "knowledge_references", "references", "sources", "source",
+    "results", "documents", "chunks",
+)
+SOURCE_HINT_KEYS = {
+    "citation_id", "title", "document_name", "knowledge_title", "file_name",
+    "filename", "name", "doc", "doc_name", "knowledge_id", "document_id",
+    "chunk_id", "source_url", "url", "knowledge_base", "knowledge_base_name",
+}
 
 
 class WeKnoraAgentClientError(RuntimeError):
@@ -59,6 +72,80 @@ def _set_socket_timeout(response: Any, timeout: float) -> None:
                 pass
 
 
+def _select_final_answer_text(text: str) -> str:
+    """Prefer WeKnora's explicit final-answer block over earlier draft text."""
+    blocks = [
+        match.group("body").strip()
+        for match in FINAL_ANSWER_BLOCK.finditer(text or "")
+        if match.group("body").strip()
+    ]
+    return blocks[-1] if blocks else text
+
+
+def _looks_like_source(value: Any) -> bool:
+    return isinstance(value, dict) and bool(SOURCE_HINT_KEYS.intersection(value))
+
+
+def _append_reference_items(
+    output: list[dict[str, Any]], value: Any, *, strict: bool = False, depth: int = 0
+) -> None:
+    if len(output) >= MAX_SOURCES or depth > 5:
+        return
+    if isinstance(value, list):
+        if strict and not all(isinstance(item, dict) for item in value):
+            raise WeKnoraAgentClientError(
+                "invalid_event", "knowledge service returned invalid references"
+            )
+        for item in value:
+            if len(output) >= MAX_SOURCES:
+                break
+            if _looks_like_source(item):
+                output.append(dict(item))
+            elif isinstance(item, dict):
+                _append_reference_items(output, item, strict=False, depth=depth + 1)
+        return
+    if isinstance(value, dict):
+        if _looks_like_source(value):
+            output.append(dict(value))
+            return
+        for key in REFERENCE_KEYS:
+            if key in value:
+                _append_reference_items(output, value.get(key), strict=strict, depth=depth + 1)
+        for nested_key in ("data", "metadata", "payload", "result", "output"):
+            nested = value.get(nested_key)
+            if isinstance(nested, (dict, list)):
+                _append_reference_items(output, nested, strict=False, depth=depth + 1)
+
+
+def _extract_references(item: dict[str, Any], *, strict: bool = False) -> list[dict[str, Any]]:
+    refs: list[dict[str, Any]] = []
+    _append_reference_items(refs, item, strict=strict)
+    content = item.get("content")
+    if isinstance(content, str) and content.strip().startswith(("{", "[")):
+        try:
+            parsed = json.loads(content)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, (dict, list)):
+            _append_reference_items(refs, parsed)
+    return refs[:MAX_SOURCES]
+
+
+def _extend_sources(sources: list[dict[str, Any]], refs: list[dict[str, Any]]) -> None:
+    seen = {
+        json.dumps(source, ensure_ascii=False, sort_keys=True, default=str)
+        for source in sources
+    }
+    for ref in refs:
+        if len(sources) >= MAX_SOURCES:
+            return
+        key = json.dumps(ref, ensure_ascii=False, sort_keys=True, default=str)
+        if key in seen:
+            continue
+        seen.add(key)
+        sources.append(ref)
+
+
 class _Response:
     def __init__(self, response: Any, deadline: float, clock: Callable[[], float] = time.monotonic):
         self.response = response
@@ -88,7 +175,7 @@ def _default_transport(url: str, headers: dict[str, str], payload: dict[str, Any
     request = urllib.request.Request(url, json.dumps(payload, separators=(",", ":")).encode(), headers, method="POST")
     deadline = time.monotonic() + timeout
     try:
-        return _Response(_NO_REDIRECT_OPENER.open(request, timeout=timeout), deadline)
+        return _Response(NO_REDIRECT_OPENER.open(request, timeout=timeout), deadline)
     except urllib.error.HTTPError as exc:
         return _Response(exc, deadline)
 
@@ -97,7 +184,7 @@ def _default_delete_transport(url: str, headers: dict[str, str], timeout: float)
     request = urllib.request.Request(url, headers=headers, method="DELETE")
     deadline = time.monotonic() + timeout
     try:
-        return _Response(_NO_REDIRECT_OPENER.open(request, timeout=timeout), deadline)
+        return _Response(NO_REDIRECT_OPENER.open(request, timeout=timeout), deadline)
     except urllib.error.HTTPError as exc:
         return _Response(exc, deadline)
 
@@ -154,7 +241,7 @@ class WeKnoraAgentClient:
         if not base_url.strip() or not self.api_key or not self.agent_id or timeout <= 0:
             raise WeKnoraAgentClientError("configuration_error", "WeKnora Agent client configuration is incomplete")
         try:
-            self.base_url = _normalize_base_url(base_url)
+            self.base_url = normalize_base_url(base_url)
         except Exception:
             raise WeKnoraAgentClientError("configuration_error", "WeKnora Agent client configuration is invalid") from None
         self.timeout, self.transport, self.clock = timeout, transport or _default_transport, clock
@@ -282,13 +369,12 @@ class WeKnoraAgentClient:
                     if sum(len(x.encode()) for x in answer) > MAX_ANSWER_BYTES:
                         raise WeKnoraAgentClientError("answer_too_large", "knowledge service answer exceeded the size limit")
                 elif kind in ("references", "source"):
-                    refs = item.get("knowledge_references", item.get("data", {}).get("references", []))
-                    if not isinstance(refs, list) or not all(isinstance(x, dict) for x in refs):
-                        raise WeKnoraAgentClientError("invalid_event", "knowledge service returned invalid references")
-                    sources.extend(refs[: max(0, MAX_SOURCES - len(sources))])
+                    _extend_sources(sources, _extract_references(item, strict=True))
                 elif kind in ("tool_call", "tool_result"):
                     event = {"type": kind, "content": item.get("content", ""), "data": item.get("data", {})}
                     tools.append(event)
+                    if kind == "tool_result":
+                        _extend_sources(sources, _extract_references(item))
                     if progress:
                         try:
                             progress(event)
@@ -305,7 +391,7 @@ class WeKnoraAgentClient:
                             pass
                 elif kind == "complete":
                     complete = True
-            text = "".join(answer)
+            text = _select_final_answer_text("".join(answer))
             if not complete:
                 raise WeKnoraAgentClientError("incomplete_stream", "knowledge service stream ended before completion", retryable=True)
             if not text:
@@ -347,6 +433,8 @@ class WeKnoraAgentClient:
         except OSError:
             raise WeKnoraAgentClientError("network_error", "knowledge service could not be reached", retryable=True) from None
         try:
+            if response.status == 404:
+                return None
             self._check_status(response)
         finally:
             response.close()
